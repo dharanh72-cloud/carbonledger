@@ -1,6 +1,7 @@
 # CarbonLedger
-
 [![CI](https://github.com/dharanh72-cloud/carbonledger/actions/workflows/ci.yml/badge.svg)](https://github.com/dharanh72-cloud/carbonledger/actions/workflows/ci.yml)
+
+**Live demo:** https://carbonledger-three.vercel.app
 
 A tamper-evident carbon-credit ledger, built to show six data structures and algorithms doing real work on one problem
 instead of six toy demos. Log eco-actions, reject duplicate claims, rank contributors, allocate a green-fund budget, and
@@ -59,10 +60,10 @@ move them. The simulator and the integrity, leaderboard and solver views are com
 
 ## Tests and the bugs they found
 
-CI (`.github/workflows/ci.yml`) builds the C code with warnings as errors, runs the C end-to-end suite (14 tests), then type-checks,
+CI (`.github/workflows/ci.yml`) builds the C code with warnings as errors, runs the SHA-256 known-answer tests and the C end-to-end suite (30 tests), then type-checks,
 tests and builds the web app. The tests are written to catch edge cases: tamper localisation is checked at **every index
 for ledger sizes 1 to 8** (C) and for sizes 1, 2, 3, 5, 8, 13, 64 and 100 (TypeScript), DP and Branch & Bound are checked
-against brute force on 60 random instances, and SHA-256 is checked against published vectors and Node's `crypto`.
+against brute force on 60 random instances, and SHA-256 is checked against published vectors in both C and TypeScript (and against Node's `crypto`).
 
 Defects found while building this, all fixed:
 

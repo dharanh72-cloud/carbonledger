@@ -1,0 +1,3 @@
+# Golden fixtures must stay byte-for-byte identical on every platform
+c-version/tests/golden/* -text
+*.sh text eol=lf

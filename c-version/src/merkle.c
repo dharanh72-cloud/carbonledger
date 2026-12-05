@@ -1,8 +1,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 #include "merkle.h"
 #include "hash.h"
+#include "sha256.h"
+#include "fsutil.h"
 
 /* --- internal: build a tree bottom-up from an array of leaf hashes ---
 
@@ -12,7 +15,7 @@
    read from the record's stored record_hash field, which is what
    makes tampering detectable (see merkle_build() below).
 
-   PARENT hash: a parent's hash = hash_string("leftHash|rightHash").
+   PARENT hash: a parent's hash = SHA-256(0x01 || leftHash || rightHash).
    Concatenating both children's hashes and hashing the result means
    the parent's hash depends on everything beneath it, all the way
    down to every leaf in its subtree.
@@ -24,7 +27,7 @@
    just the root hash against a trusted root is enough to detect a
    tampered record ANYWHERE in the tree - no need to check every
    record individually. */
-static MerkleNode *build_from_hashes(unsigned long *hashes, int count) {
+static MerkleNode *build_from_hashes(const Hash256 *hashes, int count) {
     if (count == 0) return NULL;
 
     /* create leaf nodes */
@@ -46,11 +49,8 @@ static MerkleNode *build_from_hashes(unsigned long *hashes, int count) {
             /* if odd number of nodes, pair the last one with itself */
             MerkleNode *r = (2 * i + 1 < level_size) ? level[2 * i + 1] : level[2 * i];
 
-            char buffer[64];
-            snprintf(buffer, sizeof(buffer), "%lu|%lu", l->hash, r->hash);
-
             MerkleNode *parent = malloc(sizeof(MerkleNode));
-            parent->hash = hash_string(buffer);
+            parent->hash = hash_node(&l->hash, &r->hash);
             parent->left = l;
             parent->right = r;
             parent->lo = l->lo;
@@ -72,15 +72,21 @@ void ledger_init(Ledger *ledger) {
     ledger->root = NULL;
 }
 
-unsigned long merkle_build(Ledger *ledger) {
-    if (ledger->record_count == 0) return 0;
+Hash256 merkle_build(Ledger *ledger) {
+    Hash256 zero;
+    memset(&zero, 0, sizeof(zero));
+    if (ledger->record_count == 0) {
+        merkle_free(ledger->root);
+        ledger->root = NULL;
+        return zero;
+    }
 
     /* IMPORTANT: recompute each leaf hash fresh from the record's current
        field values (not the stored record_hash field). This is what makes
        tampering detectable - if a field like co2_saved is edited directly
        in memory/disk, the freshly computed hash will no longer match the
        old stored one, and the root hash will change. */
-    unsigned long hashes[MAX_RECORDS];
+    Hash256 hashes[MAX_RECORDS];
     for (int i = 0; i < ledger->record_count; i++)
         hashes[i] = hash_record(&ledger->records[i]);
 
@@ -89,15 +95,28 @@ unsigned long merkle_build(Ledger *ledger) {
     return ledger->root->hash;
 }
 
-unsigned long ledger_commit(Ledger *ledger, Record r) {
+Hash256 merkle_root_of_prefix(const Ledger *ledger, int count) {
+    Hash256 zero;
+    memset(&zero, 0, sizeof(zero));
+    if (count <= 0 || count > ledger->record_count) return zero;
+    Hash256 hashes[MAX_RECORDS];
+    for (int i = 0; i < count; i++)
+        hashes[i] = hash_record(&ledger->records[i]);
+    MerkleNode *root = build_from_hashes(hashes, count);
+    Hash256 out = root->hash;
+    merkle_free(root);
+    return out;
+}
+
+Hash256 ledger_commit(Ledger *ledger, Record r) {
     r.record_hash = hash_record(&r);
     ledger->records[ledger->record_count++] = r;
     return merkle_build(ledger);
 }
 
-int ledger_verify(Ledger *ledger, unsigned long trusted_root) {
-    unsigned long current_root = merkle_build(ledger);
-    return current_root == trusted_root;
+int ledger_verify(Ledger *ledger, const Hash256 *trusted_root) {
+    Hash256 current_root = merkle_build(ledger);
+    return hash_equal(&current_root, trusted_root);
 }
 
 /* Walks two trees (trusted snapshot vs recomputed) together.
@@ -125,7 +144,7 @@ static void locate_tamper(MerkleNode *trusted, MerkleNode *current,
                            int *out_indices, int *out_count) {
     if (trusted == NULL || current == NULL) return;
 
-    if (trusted->hash == current->hash) return; /* this whole branch is fine */
+    if (hash_equal(&trusted->hash, &current->hash)) return; /* this whole branch is fine */
 
     /* Each node stores the record range [lo, hi] it covers. Using the stored
        range (instead of splitting [lo, hi] at the midpoint) keeps indices
@@ -143,18 +162,21 @@ static void locate_tamper(MerkleNode *trusted, MerkleNode *current,
         locate_tamper(trusted->right, current->right, out_indices, out_count);
 }
 
-void ledger_find_tampered(Ledger *ledger, unsigned long trusted_root) {
+void ledger_find_tampered(Ledger *ledger, const Hash256 *trusted_root) {
     /* Rebuild "trusted" tree from the hashes ledger currently thinks are
        correct is not possible after tampering in-place, so in real use
        the trusted tree must be kept from the last verified snapshot.
        Here we demonstrate by rebuilding current tree and walking against
        the last known-good root's stored structure. */
-    unsigned long current_root = merkle_build(ledger);
-    if (current_root == trusted_root) {
+    Hash256 current_root = merkle_build(ledger);
+    if (hash_equal(&current_root, trusted_root)) {
         printf("  -> No tampering found.\n");
         return;
     }
-    printf("  -> Root mismatch! Expected %lu, got %lu\n", trusted_root, current_root);
+    char want[65], got[65];
+    hash_to_hex(trusted_root, want);
+    hash_to_hex(&current_root, got);
+    printf("  -> Root mismatch! Expected %.16s..., got %.16s...\n", want, got);
     printf("  -> (Use ledger_find_tampered_against snapshot for exact index)\n");
 }
 
@@ -168,7 +190,7 @@ int ledger_find_tampered_against(Ledger *ledger, MerkleNode *trusted_root_node, 
 }
 
 MerkleNode *build_from_hashes_from_ledger(Ledger *ledger) {
-    unsigned long hashes[MAX_RECORDS];
+    Hash256 hashes[MAX_RECORDS];
     for (int i = 0; i < ledger->record_count; i++)
         hashes[i] = hash_record(&ledger->records[i]); /* recompute fresh, catches edits */
     return build_from_hashes(hashes, ledger->record_count);
@@ -185,35 +207,82 @@ void merkle_free(MerkleNode *node) {
 
 /* ---------------- persistence ---------------- */
 
-/* Simple binary format:
-     [4 bytes]  magic "CLDG"
-     [4 bytes]  int record_count
-     [record_count * sizeof(Record)] raw records
+/* See merkle.h for the v2 format. Every field is written byte by byte in
+   little-endian order, so the file does not depend on struct padding, the
+   size of `long`, or the CPU's byte order. We deliberately do NOT persist the
+   Merkle tree, AVL registry, or hash table - they are derived state and are
+   rebuilt from the records after loading (no pointers are ever serialized). */
 
-   We deliberately do NOT persist the Merkle tree, AVL registry, or
-   hash table - those are all derived state and get rebuilt from the
-   records after loading. This keeps the on-disk format small and
-   avoids ever having to serialize pointers. */
+#define REC_BYTES (MAX_STR + MAX_STR + 8 + 8 + 32)
+
+static void put_u32(uint8_t *p, uint32_t v) {
+    for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i));
+}
+static void put_u64(uint8_t *p, uint64_t v) {
+    for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (8 * i));
+}
+static uint32_t get_u32(const uint8_t *p) {
+    uint32_t v = 0;
+    for (int i = 3; i >= 0; i--) v = (v << 8) | p[i];
+    return v;
+}
+static uint64_t get_u64(const uint8_t *p) {
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; i--) v = (v << 8) | p[i];
+    return v;
+}
+
+static void encode_record(const Record *r, uint8_t *out) {
+    memset(out, 0, REC_BYTES);
+    memcpy(out, r->user_id, MAX_STR);
+    memcpy(out + MAX_STR, r->action, MAX_STR);
+    uint64_t bits;
+    memcpy(&bits, &r->co2_saved, 8);              /* assumes IEEE-754 doubles */
+    put_u64(out + 2 * MAX_STR, bits);
+    put_u64(out + 2 * MAX_STR + 8, (uint64_t)(int64_t)r->timestamp);
+    memcpy(out + 2 * MAX_STR + 16, r->record_hash.b, 32);
+}
+
+static void decode_record(const uint8_t *in, Record *r) {
+    memcpy(r->user_id, in, MAX_STR);
+    memcpy(r->action, in + MAX_STR, MAX_STR);
+    r->user_id[MAX_STR - 1] = '\0';               /* never trust the file to terminate strings */
+    r->action[MAX_STR - 1] = '\0';
+    uint64_t bits = get_u64(in + 2 * MAX_STR);
+    memcpy(&r->co2_saved, &bits, 8);
+    r->timestamp = (long)(int64_t)get_u64(in + 2 * MAX_STR + 8);
+    memcpy(r->record_hash.b, in + 2 * MAX_STR + 16, 32);
+}
 
 int ledger_save(const Ledger *ledger, const char *filepath) {
     if (!ledger || !filepath) return 0;
 
-    FILE *fp = fopen(filepath, "wb");
+    char tmp[512];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", filepath);
+
+    FILE *fp = fopen(tmp, "wb");
     if (!fp) {
-        fprintf(stderr, "  [ERROR] Could not open \"%s\" for writing.\n", filepath);
+        fprintf(stderr, "  [ERROR] Could not open \"%s\" for writing.\n", tmp);
         return 0;
     }
 
     int ok = 1;
-    if (fwrite(LEDGER_SAVE_MAGIC, 1, 4, fp) != 4) ok = 0;
-    if (ok && fwrite(&ledger->record_count, sizeof(int), 1, fp) != 1) ok = 0;
-    if (ok && ledger->record_count > 0 &&
-        fwrite(ledger->records, sizeof(Record), (size_t)ledger->record_count, fp)
-            != (size_t)ledger->record_count) ok = 0;
+    uint8_t head[8];
+    memcpy(head, LEDGER_SAVE_MAGIC, 4);
+    put_u32(head + 4, (uint32_t)ledger->record_count);
+    if (fwrite(head, 1, 8, fp) != 8) ok = 0;
+
+    uint8_t buf[REC_BYTES];
+    for (int i = 0; ok && i < ledger->record_count; i++) {
+        encode_record(&ledger->records[i], buf);
+        if (fwrite(buf, 1, REC_BYTES, fp) != REC_BYTES) ok = 0;
+    }
 
     if (fclose(fp) != 0) ok = 0;
+    if (ok && !fs_replace(tmp, filepath)) ok = 0;
 
     if (!ok) {
+        remove(tmp);
         fprintf(stderr, "  [ERROR] Failed writing ledger to \"%s\".\n", filepath);
         return 0;
     }
@@ -224,42 +293,46 @@ int ledger_load(Ledger *ledger, const char *filepath) {
     if (!ledger || !filepath) return 0;
 
     FILE *fp = fopen(filepath, "rb");
-    if (!fp) {
-        /* Not an error worth alarming the user over - just means no
-           save file exists yet (e.g. first run). */
-        return 0;
+    if (!fp) return 0;   /* no save file yet (first run) - not an error */
+
+    uint8_t head[8];
+    if (fread(head, 1, 8, fp) != 8) {
+        fprintf(stderr, "  [ERROR] \"%s\" is not a valid ledger save file (too short).\n", filepath);
+        fclose(fp);
+        return -1;
     }
-
-    char magic[4];
-    int count = 0;
-    int ok = 1;
-
-    if (fread(magic, 1, 4, fp) != 4 || memcmp(magic, LEDGER_SAVE_MAGIC, 4) != 0) {
+    if (memcmp(head, LEDGER_LEGACY_MAGIC, 4) == 0) {
+        fprintf(stderr, "  [ERROR] \"%s\" is a legacy v1 ledger (raw structs, 32/64-bit hashes).\n"
+                        "          It cannot be verified by this version and has been left untouched.\n"
+                        "          Move it aside to start a fresh ledger.\n", filepath);
+        fclose(fp);
+        return -1;
+    }
+    if (memcmp(head, LEDGER_SAVE_MAGIC, 4) != 0) {
         fprintf(stderr, "  [ERROR] \"%s\" is not a valid ledger save file.\n", filepath);
-        ok = 0;
+        fclose(fp);
+        return -1;
     }
 
-    if (ok && fread(&count, sizeof(int), 1, fp) != 1) {
-        fprintf(stderr, "  [ERROR] Corrupt ledger save file (missing count).\n");
-        ok = 0;
+    uint32_t count = get_u32(head + 4);
+    if (count > MAX_RECORDS) {
+        fprintf(stderr, "  [ERROR] Corrupt ledger save file (invalid record count %u).\n", (unsigned)count);
+        fclose(fp);
+        return -1;
     }
 
-    if (ok && (count < 0 || count > MAX_RECORDS)) {
-        fprintf(stderr, "  [ERROR] Corrupt ledger save file (invalid record count %d).\n", count);
-        ok = 0;
+    uint8_t buf[REC_BYTES];
+    for (uint32_t i = 0; i < count; i++) {
+        if (fread(buf, 1, REC_BYTES, fp) != REC_BYTES) {
+            fprintf(stderr, "  [ERROR] Corrupt ledger save file (truncated records).\n");
+            fclose(fp);
+            return -1;
+        }
+        decode_record(buf, &ledger->records[i]);
     }
-
-    if (ok && count > 0 &&
-        fread(ledger->records, sizeof(Record), (size_t)count, fp) != (size_t)count) {
-        fprintf(stderr, "  [ERROR] Corrupt ledger save file (truncated records).\n");
-        ok = 0;
-    }
-
     fclose(fp);
 
-    if (!ok) return 0;
-
-    ledger->record_count = count;
+    ledger->record_count = (int)count;
     ledger->root = NULL; /* caller rebuilds via refresh_trusted_snapshot()/merkle_build() */
     return 1;
 }

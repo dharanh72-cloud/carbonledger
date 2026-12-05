@@ -16,7 +16,8 @@ problem rather than six disconnected toy demos.
 - **Language:** C (C99), compiled with `gcc`
 - **Standard library only** — no external dependencies, so it builds
   anywhere a C compiler is available
-- **Persistence:** raw binary file I/O (`fwrite`/`fread`), no database
+- **Persistence:** portable binary file (fixed-width little-endian records) plus a hash-chained anchor log, no database
+- **Hashing:** SHA-256 implemented in `sha256.c` (standard library only), verified against NIST test vectors
 
 ## Data Structures Used
 
@@ -35,13 +36,13 @@ This is the core anti-fraud mechanism, so it's worth spelling out precisely
 rather than just naming the structure.
 
 **1. Leaf hash.** Every ledger record is hashed fresh from its *current*
-field values — `hash_string("user|action|co2|timestamp")` (djb2 hash, see
-`hash_record()` in `hash.c`). This is recomputed from the live record every
+field values — `SHA-256(0x00 || "user|action|co2|timestamp")` (see
+`hash_record()` in `hash.c`; the `0x00` prefix keeps leaf hashes distinct from node hashes). This is recomputed from the live record every
 time, never read from a stored "trusted" field, which is exactly what makes
 tampering visible.
 
 **2. Parent hash.** Each internal node's hash is
-`hash_string("leftChildHash|rightChildHash")` — the two children's hashes
+`SHA-256(0x01 || leftChildHash || rightChildHash)` — the two children's hashes
 concatenated and hashed together (see `build_from_hashes()` in `merkle.c`).
 
 **3. Why changing one record changes the root.** Because every parent hash
@@ -99,6 +100,30 @@ auto-saves to it on exit, so data survives between runs. Use menu option
 `11` to save manually at any point, or `12` to wipe everything and start
 fresh.
 
+### Persistence and tamper detection across runs
+
+Two files are written together: `carbonledger.dat` (the records) and
+`carbonledger.anchor` (one checkpoint per commit: record count, Merkle root,
+and a hash chain linking each checkpoint to the previous one). On startup the
+data file is checked against every checkpoint:
+
+| What happened to the file between runs | What you see |
+|---|---|
+| Record edited | `TAMPER DETECTED ON LOAD] record N was altered ...` (exact index) |
+| Record deleted / file truncated | `records are missing` |
+| Record added without going through the app | `never committed through this app` |
+| Anchor log edited | `hash chain breaks at line N` |
+| Both files rewritten consistently | not detectable locally; use `--expect-anchor` |
+
+A failed check opens the ledger **read-only** (no commits, no saves) so the
+evidence on disk is not overwritten. After each save the app prints the chain
+head; keep it off the machine and run
+`./carbonledger --expect-anchor <64-hex-head>` to catch even a full rewrite.
+
+Data file format v2 (little-endian): `"CLD2"`, `u32 count`, then `count` records
+of 176 bytes (`user_id[64]`, `action[64]`, `f64 co2`, `i64 timestamp`,
+`32-byte record_hash`). It is identical on Windows and Linux.
+
 ## Demo Steps (viva walkthrough)
 
 1. **Log actions** — Choice `1` → log a couple of actions for different
@@ -131,7 +156,10 @@ fresh.
 carbonledger/
 ├── include/
 │   ├── common.h     - shared Record struct
-│   ├── hash.h        - djb2 hashing + hash table (duplicate detection)
+│   ├── hash.h        - SHA-256 record/node hashing + hash table (duplicate detection)
+│   ├── sha256.h      - SHA-256 and hex helpers
+│   ├── anchor.h      - hash-chained checkpoint log (tamper detection across runs)
+│   ├── fsutil.h      - atomic file replace
 │   ├── merkle.h       - Merkle tree (tamper-proof ledger) + save/load
 │   ├── avl.h           - AVL tree (user/department registry)
 │   ├── trie.h           - Trie (action name lookup/autocomplete)
@@ -149,7 +177,7 @@ carbonledger/
 | 2 | AVL Tree | `registry` — self-balancing user/department index, insert/update with rotations (LL/RR/LR/RL, see comments in `avl.c`) |
 | 2 | Binary Heap | `heap.c` — leaderboard, top-K contributors without a full sort |
 | 3 | Trie | `trie.c` — known-action lookup + autocomplete |
-| 3 | Hashing & collision handling | `hash.c` — djb2 hash, chaining, duplicate-claim detection |
+| 3 | Hashing & collision handling | `hash.c` — SHA-256 fingerprints, chaining, duplicate-claim detection |
 | 3 | Merkle Tree | `merkle.c` — tamper-evident ledger, O(log n) tamper localization |
 | 4 | Dynamic Programming | `knapsack_dp()` — optimal green-fund project selection |
 | 4 | Greedy Technique | `knapsack_greedy()` — compared against DP to show suboptimality |
@@ -178,22 +206,24 @@ behavior and are the best evidence to paste into your report.
 - Single-user, single-process: the save file (`carbonledger.dat`) has no
   locking, so two instances running against the same file concurrently
   could overwrite each other's data.
-- The save file is plain binary, not encrypted or signed — someone with
-  filesystem access could still edit it directly between runs (the
-  in-app tamper detection only protects the ledger *while the program is
-  running and has a trusted root in memory*).
-- djb2 is a fast, simple hash chosen for teaching clarity, not a
-  cryptographic hash — collisions are astronomically unlikely for this
-  dataset size but djb2 offers no formal collision-resistance guarantee
-  the way SHA-256 would.
+- The save file is not encrypted or signed. Edits made to it between runs
+  are caught by the anchor log, but someone who rewrites the data file
+  *and* recomputes the whole anchor log leaves no trace on the machine;
+  keep the printed chain head elsewhere and use `--expect-anchor`.
+- A deleted anchor log cannot be told apart from a first run: the app warns
+  and starts a new chain from the existing records, accepted unverified
+  (unless `--expect-anchor` is given).
+- `sha256.c` is a plain from-scratch implementation checked against NIST
+  vectors; it is not constant-time or audited, which does not matter for
+  integrity checks on public data but would for secrets.
 - Terminal-only interface; no concurrent multi-user access.
 
 ## Future Scope
 
 - Digital signatures (e.g. per-record or per-commit) for stronger,
   non-repudiable authenticity beyond hash-based tamper detection.
-- Persistent storage with an encrypted ledger file, so tampering
-  detection extends to data at rest, not just in-memory state.
+- An encrypted ledger file, and signing the chain head (e.g. Ed25519) so
+  the anchor can be published and verified by someone else.
 - A web-based dashboard for the leaderboard and verification status.
 - Multi-level organizational hierarchy (e.g. department → sub-team →
   individual) using a tree structure layered on top of the AVL registry.

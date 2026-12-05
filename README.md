@@ -39,7 +39,7 @@ Measured, reproducible with `cd web && pnpm bench` (full tables in [docs/BENCHMA
 ```bash
 cd c-version
 make            # builds with -Wall -Wextra
-make test       # 14 end-to-end tests against the real binary
+make test       # SHA-256 known-answer tests + 30 end-to-end tests against the real binary
 ./carbonledger
 ```
 On Windows without `make`: `gcc -Wall -Wextra -Iinclude src/*.c -o carbonledger.exe`, then `.\carbonledger.exe`.
@@ -76,13 +76,23 @@ Defects found while building this, all fixed:
 
 ## Design notes and limitations
 
-- **Where the trust anchor lives.** In the C version the trusted tree is held in memory and rebuilt from the data file on
-  start, so a record edited in `carbonledger.dat` between runs is accepted as the truth. In the web app each record's
-  leaf hash is stored next to the record in `localStorage`, so someone who edits both in DevTools is not detected. The
-  Merkle check catches accidental and naive edits; a real deployment would anchor the root outside the machine
-  (publish it, or sign it).
-- **C hashing is not cryptographic.** It is a djb2-style hash on `unsigned long`, which is 32 bits on Windows and 64 bits
-  on Linux, so roots and `carbonledger.dat` are not portable across platforms. The web app uses SHA-256.
+- **Where the trust anchor lives (C).** The C app writes an append-only *anchor log* (`carbonledger.anchor`) next to the
+  data file: after every commit it records the record count and the Merkle root over those records, each entry
+  hash-chained to the previous one. On the next start the data file is re-checked against every checkpoint, so a record
+  that was **edited, deleted, or appended** in `carbonledger.dat` between runs is detected, and an edit is pinned to its
+  exact index. A ledger that fails the check opens read-only and never overwrites the evidence. What this cannot stop is
+  someone who rewrites the data file *and* recomputes the whole anchor log: nothing on the machine remembers the
+  original. The chain head printed on save is the one value to keep elsewhere; `./carbonledger --expect-anchor <head>`
+  turns that into a check. In the web app each record's leaf hash is stored next to the record in `localStorage`, so
+  someone who edits both in DevTools is not detected there.
+- **C hashing is SHA-256 and the file format is portable.** The C version used a djb2 hash on `unsigned long` (32 bits on
+  Windows, 64 on Linux) and dumped raw structs, so roots and `carbonledger.dat` differed between platforms. It now uses
+  its own SHA-256 (checked against NIST test vectors) with fixed-width little-endian fields, domain-separated leaf and
+  node hashes, and atomic saves. A golden file in the tests is verified against a root computed independently in Python.
+  Files from the old format are refused and left untouched.
+- **Anchor log edge cases.** If the data file exists but the anchor log was deleted, the app warns and starts a new chain
+  from the current records (they are accepted unverified) unless `--expect-anchor` is given. A crash between writing the
+  two files can leave a record with no checkpoint; that is reported as a failed check, not silently accepted.
 - **The web app is client-only:** no backend, no accounts, data lives in one browser (about 5 MB of `localStorage`).
 - Fixed capacity in C (`MAX_RECORDS`), single user, no locking on the data file.
 

@@ -10,3 +10,10 @@ dist/
 .vscode/
 tempCodeRunnerFile.*
 c-version/carbonledger
+
+# C build artifacts
+c-version/test_sha256
+c-version/test_sha256.exe
+
+# the golden fixtures are tracked on purpose
+!c-version/tests/golden/*

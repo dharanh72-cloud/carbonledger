@@ -2,34 +2,45 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hash.h"
+#include "sha256.h"
 
-/* Classic djb2 hash - good distribution, very simple */
-unsigned long hash_string(const char *str) {
-    unsigned long hash = 5381;
-    int c;
-    while ((c = *str++))
-        hash = ((hash << 5) + hash) + c;   /* hash * 33 + c */
-    return hash;
-}
-
-/* A record's fingerprint = hash of (user + action + co2 + timestamp).
-   Used as the Merkle tree leaf - includes timestamp so every ledger
-   entry is unique, even if the same action is legitimately logged
-   again later (e.g. tree planted this year AND next year). */
-unsigned long hash_record(const Record *r) {
+Hash256 hash_record(const Record *r) {
     char buffer[256];
-    snprintf(buffer, sizeof(buffer), "%s|%s|%.4f|%ld",
-             r->user_id, r->action, r->co2_saved, r->timestamp);
-    return hash_string(buffer);
+    /* long long + %lld so the text is identical wherever `long` is 32 or 64 bits */
+    snprintf(buffer, sizeof(buffer), "%s|%s|%.4f|%lld",
+             r->user_id, r->action, r->co2_saved, (long long)r->timestamp);
+
+    Sha256Ctx c;
+    uint8_t prefix = 0x00;
+    Hash256 out;
+    sha256_init(&c);
+    sha256_update(&c, &prefix, 1);
+    sha256_update(&c, buffer, strlen(buffer));
+    sha256_final(&c, &out);
+    return out;
 }
 
-/* Duplicate-claim key: user + action only, NO timestamp. This is what
-   actually stops someone claiming credit for the same action twice -
-   e.g. "solar_panel_installed" by CS_Dept can only ever be logged once. */
-unsigned long hash_duplicate_key(const char *user_id, const char *action) {
+Hash256 hash_node(const Hash256 *left, const Hash256 *right) {
+    Sha256Ctx c;
+    uint8_t prefix = 0x01;
+    Hash256 out;
+    sha256_init(&c);
+    sha256_update(&c, &prefix, 1);
+    sha256_update(&c, left->b, 32);
+    sha256_update(&c, right->b, 32);
+    sha256_final(&c, &out);
+    return out;
+}
+
+uint64_t hash_duplicate_key(const char *user_id, const char *action) {
     char buffer[256];
     snprintf(buffer, sizeof(buffer), "%s|%s", user_id, action);
-    return hash_string(buffer);
+    Hash256 h;
+    sha256(buffer, strlen(buffer), &h);
+    uint64_t k = 0;
+    for (int i = 0; i < 8; i++)
+        k = (k << 8) | h.b[i];
+    return k;
 }
 
 void hash_table_init(HashTable *table) {
@@ -38,8 +49,8 @@ void hash_table_init(HashTable *table) {
     table->count = 0;
 }
 
-int hash_table_contains(HashTable *table, unsigned long key) {
-    int idx = key % HASH_TABLE_SIZE;
+int hash_table_contains(HashTable *table, uint64_t key) {
+    int idx = (int)(key % HASH_TABLE_SIZE);
     HashNode *node = table->buckets[idx];
     while (node) {
         if (node->key == key) return 1;
@@ -48,8 +59,8 @@ int hash_table_contains(HashTable *table, unsigned long key) {
     return 0;
 }
 
-void hash_table_insert(HashTable *table, unsigned long key) {
-    int idx = key % HASH_TABLE_SIZE;
+void hash_table_insert(HashTable *table, uint64_t key) {
+    int idx = (int)(key % HASH_TABLE_SIZE);
     HashNode *node = malloc(sizeof(HashNode));
     node->key = key;
     node->next = table->buckets[idx];   /* insert at head (chaining) */

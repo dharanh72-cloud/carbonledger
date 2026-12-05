@@ -5,6 +5,8 @@
 #include "common.h"
 #include "hash.h"
 #include "merkle.h"
+#include "anchor.h"
+#include "sha256.h"
 #include "avl.h"
 #include "trie.h"
 #include "heap.h"
@@ -15,7 +17,13 @@ static Ledger ledger;
 static HashTable seen;
 static AVLNode *registry = NULL;       /* user/department registry */
 static TrieNode *catalog = NULL;       /* known actions -> CO2 factor */
-static unsigned long trusted_root = 0;
+static Hash256 trusted_root;           /* all-zero = empty ledger */
+static AnchorLog anchors;              /* checkpoint chain kept next to the data file */
+
+/* If the data/anchor files fail their checks at startup, the ledger is opened
+   read-only: no commits, no saves, so the evidence on disk is never overwritten. */
+static int locked = 0;
+static char lock_reason[320];
 static MerkleNode *trusted_snapshot = NULL;
 
 /* Snapshot of record *values* as of the last verified/committed state,
@@ -26,6 +34,14 @@ static Record trusted_records[MAX_RECORDS];
 static int trusted_record_count = 0;
 
 #define SAVE_FILE "carbonledger.dat"
+#define ANCHOR_FILE "carbonledger.anchor"
+
+static void hex_short(const Hash256 *h, char out[17]) {
+    char full[65];
+    hash_to_hex(h, full);
+    memcpy(out, full, 16);
+    out[16] = '\0';
+}
 
 /* sample green-fund projects for the budget allocator */
 static Project projects[] = {
@@ -205,7 +221,8 @@ static void seed_action_catalog(void) {
 static void refresh_trusted_snapshot(void) {
     merkle_free(trusted_snapshot);
     trusted_snapshot = build_from_hashes_from_ledger(&ledger);
-    trusted_root = trusted_snapshot ? trusted_snapshot->hash : 0;
+    if (trusted_snapshot) trusted_root = trusted_snapshot->hash;
+    else memset(&trusted_root, 0, sizeof(trusted_root));
 
     trusted_record_count = ledger.record_count;
     if (trusted_record_count > 0)
@@ -218,7 +235,7 @@ static void refresh_trusted_snapshot(void) {
 static void rebuild_derived_state_from_records(void) {
     for (int i = 0; i < ledger.record_count; i++) {
         Record *r = &ledger.records[i];
-        unsigned long dup_key = hash_duplicate_key(r->user_id, r->action);
+        uint64_t dup_key = hash_duplicate_key(r->user_id, r->action);
         hash_table_insert(&seen, dup_key);
         registry = avl_insert_or_update(registry, r->user_id, r->co2_saved);
     }
@@ -253,14 +270,46 @@ static void normalize_action_name(char *buf) {
     strcpy(buf, out);
 }
 
-static void action_save(void) {
-    if (ledger_save(&ledger, SAVE_FILE))
+/* Writes the data file and the anchor log together. Returns 1 on success. */
+static int save_all(int announce) {
+    if (locked) {
+        if (announce)
+            printf("  [NOT SAVED] The ledger is locked (integrity check failed at startup);\n"
+                   "              the files on disk are left exactly as they were.\n");
+        return 0;
+    }
+    if (!ledger_save(&ledger, SAVE_FILE)) return 0;
+    if (!anchor_save(&anchors, ANCHOR_FILE)) return 0;
+    if (announce) {
         printf("  [SAVED] Ledger (%d records) written to \"%s\".\n", ledger.record_count, SAVE_FILE);
+        if (anchors.n > 0) {
+            char head[65];
+            Hash256 h = anchor_head(&anchors);
+            hash_to_hex(&h, head);
+            printf("  [ANCHOR] chain head: %s\n", head);
+            printf("           Keep this somewhere off this machine; start with --expect-anchor <head>\n"
+                   "           to detect someone rewriting both files.\n");
+        }
+    }
+    return 1;
+}
+
+static void action_save(void) {
+    save_all(1);
 }
 
 /* ---------------- menu actions ---------------- */
 
 static void action_log(void) {
+    if (locked) {
+        printf("  [REFUSED] The ledger is locked: %s\n", lock_reason);
+        return;
+    }
+    if (!ledger_verify(&ledger, &trusted_root)) {
+        printf("  [REFUSED] The ledger fails its integrity check, so nothing new can be committed on top of it.\n"
+               "            Run 'Verify ledger' to locate the tampered record.\n");
+        return;
+    }
     char user[MAX_STR], action[MAX_STR];
     if (!read_username("User/Department ID: ", user)) return;
     if (!read_line("Action name (e.g. tree_planted): ", action)) return;
@@ -273,7 +322,7 @@ static void action_log(void) {
         return;
     }
 
-    unsigned long dup_key = hash_duplicate_key(user, action);
+    uint64_t dup_key = hash_duplicate_key(user, action);
     if (hash_table_contains(&seen, dup_key)) {
         printf("  [REJECTED] %s has already claimed \"%s\" before (duplicate).\n", user, action);
         return;
@@ -289,14 +338,17 @@ static void action_log(void) {
     r.record_hash = hash_record(&r);
 
     hash_table_insert(&seen, dup_key);
-    unsigned long new_root = ledger_commit(&ledger, r);
+    Hash256 new_root = ledger_commit(&ledger, r);
+    anchor_append(&anchors, ledger.record_count, &new_root);
     long rotations_before = avl_rotation_count();
     registry = avl_insert_or_update(registry, user, co2);
     long rotations_after = avl_rotation_count();
     refresh_trusted_snapshot();
 
-    printf("  [COMMITTED] %s by %s | CO2 saved: %.1f kg | ledger root: %lu\n",
-           action, user, co2, new_root);
+    char root_short[17];
+    hex_short(&new_root, root_short);
+    printf("  [COMMITTED] %s by %s | CO2 saved: %.1f kg | ledger root: %s\n",
+           action, user, co2, root_short);
 
     AVLNode *node = avl_search(registry, user);
     if (node) {
@@ -338,9 +390,14 @@ static void action_autocomplete(void) {
 }
 
 static void action_verify(void) {
-    int ok = ledger_verify(&ledger, trusted_root);
+    int ok = ledger_verify(&ledger, &trusted_root) && !locked;
     printf("  Verify result: %s\n", ok ? "OK - ledger intact" : "TAMPERED!");
     if (ok) return;
+
+    if (locked) {
+        printf("  %s\n", lock_reason);
+        return;
+    }
 
     printf("  Locating tampered record(s)...\n");
     int indices[MAX_RECORDS];
@@ -420,8 +477,10 @@ static void action_display_records(void) {
            "----------", "-----------", "--------------------");
     for (int i = 0; i < ledger.record_count; i++) {
         Record *r = &ledger.records[i];
-        printf("  %-5d  %-15s  %-22s  %10.1f  %11ld  %-20lu\n",
-               i, r->user_id, r->action, r->co2_saved, r->timestamp, r->record_hash);
+        char h[17];
+        hex_short(&r->record_hash, h);
+        printf("  %-5d  %-15s  %-22s  %10.1f  %11ld  %-20s\n",
+               i, r->user_id, r->action, r->co2_saved, r->timestamp, h);
     }
 }
 
@@ -450,7 +509,15 @@ static void action_summary(void) {
     printf("  Total users registered: %d\n", user_count);
     printf("  Total CO2 saved (all) : %.1f kg\n", total_co2);
     printf("  AVL rotations so far  : %ld (last: %s)\n", avl_rotation_count(), avl_last_rotation());
-    printf("  Current Merkle root   : %lu\n", trusted_root);
+    char root_hex[65];
+    hash_to_hex(&trusted_root, root_hex);
+    printf("  Current Merkle root   : %s\n", root_hex);
+    if (anchors.n > 0) {
+        Hash256 h = anchor_head(&anchors);
+        hash_to_hex(&h, root_hex);
+        printf("  Anchor chain head     : %s (%d checkpoints)\n", root_hex, anchors.n);
+    }
+    if (locked) printf("  Status                : LOCKED (read-only) - %s\n", lock_reason);
 }
 
 static void action_reset(void) {
@@ -470,16 +537,22 @@ static void action_reset(void) {
     avl_reset_rotation_stats();
     merkle_free(trusted_snapshot);
     trusted_snapshot = NULL;
-    trusted_root = 0;
+    memset(&trusted_root, 0, sizeof(trusted_root));
     trusted_record_count = 0;
+    anchor_init(&anchors);
+    locked = 0;
+    lock_reason[0] = '\0';
 
     remove(SAVE_FILE); /* ok if it doesn't exist yet */
-    printf("  [RESET] Ledger cleared and save file removed.\n");
+    remove(ANCHOR_FILE);
+    printf("  [RESET] Ledger cleared and save + anchor files removed.\n");
 }
 
 static void print_menu(void) {
     printf("\n\n===================== CarbonLedger =====================\n");
-    printf(" Records: %-4d   Merkle root: %lu\n", ledger.record_count, trusted_root);
+    char root_short[17];
+    hex_short(&trusted_root, root_short);
+    printf(" Records: %-4d   Merkle root: %s%s\n", ledger.record_count, root_short, locked ? "   [LOCKED]" : "");
     printf("----------------------------------------------------------\n");
     printf(" 1. Log an eco-action\n");
     printf(" 2. View leaderboard (top contributors)\n");
@@ -498,8 +571,85 @@ static void print_menu(void) {
     printf("Choice: ");
 }
 
-int main(void) {
+/* Called after the data file loaded: compare it with the anchor log and decide
+   whether the ledger can be trusted. Sets `locked` and `lock_reason` if not. */
+static void check_integrity_at_startup(int have_expect, const Hash256 *expect) {
+    int bad_line = 0;
+    AnchorLoadResult lr = anchor_load(&anchors, ANCHOR_FILE, &bad_line);
+
+    if (lr == ANCHOR_LOAD_BAD_FORMAT) {
+        locked = 1;
+        snprintf(lock_reason, sizeof(lock_reason),
+                 "\"%s\" is unreadable or malformed, so the ledger cannot be checked.", ANCHOR_FILE);
+    } else if (lr == ANCHOR_LOAD_CHAIN_BROKEN) {
+        locked = 1;
+        snprintf(lock_reason, sizeof(lock_reason),
+                 "\"%s\" was edited: its hash chain breaks at line %d.", ANCHOR_FILE, bad_line);
+    } else if (lr == ANCHOR_LOAD_MISSING) {
+        if (ledger.record_count > 0 && !have_expect) {
+            printf("[WARNING] No anchor log (\"%s\") next to the data file. Starting a new chain from the\n"
+                   "          current %d record(s); they are accepted as-is, NOT verified.\n",
+                   ANCHOR_FILE, ledger.record_count);
+            Hash256 root = merkle_build(&ledger);
+            anchor_append(&anchors, ledger.record_count, &root);
+        } else if (ledger.record_count > 0) {
+            locked = 1;
+            snprintf(lock_reason, sizeof(lock_reason),
+                     "no anchor log found, but --expect-anchor was given: the chain head cannot match.");
+        }
+    } else {
+        int lo = 0, hi = 0;
+        AnchorCheckResult cr = anchor_check(&anchors, &ledger, &lo, &hi);
+        if (cr == ANCHOR_CHECK_ALTERED) {
+            locked = 1;
+            if (lo == hi)
+                snprintf(lock_reason, sizeof(lock_reason),
+                         "record %d was altered after it was committed.", lo);
+            else
+                snprintf(lock_reason, sizeof(lock_reason),
+                         "a record in index range %d-%d was altered after it was committed.", lo, hi);
+        } else if (cr == ANCHOR_CHECK_RECORDS_MISSING) {
+            locked = 1;
+            snprintf(lock_reason, sizeof(lock_reason),
+                     "records are missing: the anchor log covers records up to index %d, the data file ends at %d.",
+                     hi, lo - 1);
+        } else if (cr == ANCHOR_CHECK_UNANCHORED) {
+            locked = 1;
+            snprintf(lock_reason, sizeof(lock_reason),
+                     "record(s) %d-%d are in the data file but were never committed through this app.", lo, hi);
+        }
+    }
+
+    if (!locked && have_expect) {
+        Hash256 head = anchor_head(&anchors);
+        if (!hash_equal(&head, expect)) {
+            locked = 1;
+            snprintf(lock_reason, sizeof(lock_reason),
+                     "ANCHOR HEAD MISMATCH: the chain head does not equal the value passed to --expect-anchor.");
+        }
+    }
+}
+
+int main(int argc, char **argv) {
+    Hash256 expect;
+    int have_expect = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--expect-anchor") == 0 && i + 1 < argc) {
+            if (!hash_from_hex(argv[i + 1], &expect)) {
+                fprintf(stderr, "--expect-anchor needs 64 hex characters.\n");
+                return 2;
+            }
+            have_expect = 1;
+            i++;
+        } else {
+            fprintf(stderr, "Usage: %s [--expect-anchor <64-hex chain head>]\n", argv[0]);
+            return 2;
+        }
+    }
+
     ledger_init(&ledger);
+    anchor_init(&anchors);
+    memset(&trusted_root, 0, sizeof(trusted_root));
     hash_table_init(&seen);
     catalog = trie_create_node();
     seed_action_catalog();
@@ -507,11 +657,35 @@ int main(void) {
     printf("=== Welcome to CarbonLedger ===\n");
     printf("A tamper-proof carbon credit tracker with fraud detection.\n");
 
-    if (ledger_load(&ledger, SAVE_FILE)) {
+    int lr = ledger_load(&ledger, SAVE_FILE);
+    if (lr == 1) {
         printf("[LOADED] %d record(s) restored from \"%s\".\n", ledger.record_count, SAVE_FILE);
         rebuild_derived_state_from_records();
+        check_integrity_at_startup(have_expect, &expect);
+        if (locked) {
+            printf("\n[TAMPER DETECTED ON LOAD] %s\n", lock_reason);
+            printf("  The ledger is open READ-ONLY. Nothing will be written to disk, so the evidence stays intact.\n");
+            /* keep the last trusted root so 'Verify' reports the mismatch */
+            if (anchors.n > 0) trusted_root = anchors.cp[anchors.n - 1].root;
+            merkle_free(trusted_snapshot);
+            trusted_snapshot = NULL;
+        } else if (anchors.n > 0) {
+            printf("[VERIFIED] %d record(s) match %d anchored checkpoint(s).\n", ledger.record_count, anchors.n);
+        }
+    } else if (lr == -1) {
+        locked = 1;
+        snprintf(lock_reason, sizeof(lock_reason),
+                 "\"%s\" could not be read (see the error above); it will not be overwritten.", SAVE_FILE);
+        printf("[LOCKED] %s\n", lock_reason);
     } else {
-        printf("[INFO] No existing save file found - starting with an empty ledger.\n");
+        if (have_expect) {
+            locked = 1;
+            snprintf(lock_reason, sizeof(lock_reason),
+                     "--expect-anchor was given but there is no data file to check.");
+            printf("[LOCKED] %s\n", lock_reason);
+        } else {
+            printf("[INFO] No existing save file found - starting with an empty ledger.\n");
+        }
     }
 
     int choice;
@@ -551,7 +725,7 @@ int main(void) {
         }
     } while (choice != 0);
 
-    ledger_save(&ledger, SAVE_FILE);
+    save_all(0);
 
     merkle_free(trusted_snapshot);
     merkle_free(ledger.root);
